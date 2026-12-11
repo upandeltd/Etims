@@ -105,7 +105,7 @@ def _load_template():
         return json.load(f)["raw_commands"]
 
 
-def _render(vat, signed=True):
+def _render(vat, signed=True, doc=None):
     env = SandboxedEnvironment()  # mirrors Frappe: no trim_blocks/lstrip_blocks
     env.filters["safe"] = lambda v: v
     frappe = SimpleNamespace(
@@ -113,7 +113,7 @@ def _render(vat, signed=True):
         db=_FakeDB(vat),
     )
     return env.from_string(_load_template()).render(
-        doc=_make_doc(vat, signed), frappe=frappe, escpos_qr=escpos_qr,
+        doc=doc or _make_doc(vat, signed), frappe=frappe, escpos_qr=escpos_qr,
     )
 
 
@@ -181,6 +181,27 @@ class TestPosReceiptQr(unittest.TestCase):
 
     def test_qr_absent_until_signed(self):
         self.assertNotIn("\x1d\x28\x6b", _render(vat=True, signed=False))
+
+
+class TestPosReceiptAlignment(unittest.TestCase):
+    def test_items_tax_and_totals_share_one_48_col_grid(self):
+        lines = _visible_lines(_render(vat=True))
+        item = next(l for l in lines if l.startswith("A  Coca"))
+        tax = next(l for l in lines if l.startswith("A ") and "189.66" in l and "Coca" not in l)
+        net = next(l for l in lines if l.startswith("Net Amount"))
+        for row in (item, tax, net):
+            self.assertEqual(len(row), 48)  # last char sits on col 48
+        for row in (item, tax):  # price and taxable end on the same column
+            self.assertTrue(row[36] != " " and row[37] == " ")
+
+    def test_long_item_name_wraps_without_losing_text(self):
+        name = "Full Face Motorbike Helmet Matte Black Large"
+        doc = _make_doc(vat=True)
+        doc.items[0].item_name = name
+        lines = _visible_lines(_render(vat=True, doc=doc))
+        i = next(i for i, l in enumerate(lines) if l.startswith("A  Full"))
+        self.assertEqual(lines[i][3:22].strip() + " " + lines[i + 1].strip(), name)
+        self.assertLessEqual(max(len(lines[i]), len(lines[i + 1])), 48)
 
 
 if __name__ == "__main__":
