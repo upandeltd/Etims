@@ -201,6 +201,12 @@ doc_events = {
 scheduler_events = {
 	"cron": {
 		"*/5 * * * *": ["kenya_etims_compliance.custom_methods.queue_processor.retry_failed_invoices"],
+		# Settle sales KRA recorded but we never saw acknowledged (timeout / 924), and
+		# tell eTIMS administrators about any invoice still unsigned after 10 minutes.
+		"*/10 * * * *": [
+			"kenya_etims_compliance.custom_methods.queue_processor.reconcile_unsigned_sales",
+			"kenya_etims_compliance.custom_methods.queue_processor.alert_unsigned_invoices",
+		],
 		# Per TIS spec §21.8: pull pending KRA purchase records every 15 min
 		"*/15 * * * *": ["kenya_etims_compliance.tasks.fetch_purchase_transactions"],
 		# A queue row can settle on "Sent" while its Sales Invoice never got the

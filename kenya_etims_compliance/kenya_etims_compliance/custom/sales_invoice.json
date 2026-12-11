@@ -1235,7 +1235,7 @@
    "name": "Sales Invoice-custom_etims_queue_status",
    "no_copy": 1,
    "non_negative": 0,
-   "options": "\nQueued\nProcessing\nSent\nFailed",
+   "options": "\nQueued\nProcessing\nSent\nFailed\nNeeds Verification",
    "owner": "Administrator",
    "permlevel": 0,
    "placeholder": null,

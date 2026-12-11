@@ -8,6 +8,17 @@ import requests
 
 KRA_ID_MAX_LEN = 20  # KRA rejects regrId/modrId longer than this (error 910); user emails exceed it
 
+# A timeout, reset or unreadable reply on these means "KRA may have recorded it":
+# the result carries OutcomeUnknown so callers look KRA up before failing or resending.
+WRITE_ENDPOINTS = {
+	"saveTrnsSalesOsdc",
+	"insertTrnsPurchase",
+	"insertStockIO",
+	"saveStockMaster",
+	"saveItem",
+	"stockReleaseNoSaveReq",
+}
+
 
 def _cap_user_ids(node):
 	"""Truncate regrId/modrId to KRA's 20-char limit, in place, at any nesting depth."""
@@ -29,10 +40,13 @@ class KRAClient:
 	of inserting Error Logging docs (which can cascade-fail inside before_submit).
 	"""
 
-	def __init__(self, branch_id=None):
+	def __init__(self, branch_id=None, defer_breaker=False):
 		self.branch_id = branch_id or self._get_user_branch_id()
 		self.headers = self._load_headers()
 		self._settings = None
+		# True: a timeout/reset on a write endpoint does not trip the circuit breaker;
+		# the caller trips it (trip_breaker) once it has looked KRA up.
+		self.defer_breaker = defer_breaker
 
 	@property
 	def settings(self):
@@ -43,6 +57,14 @@ class KRAClient:
 
 			self._settings = get_etims_settings()
 		return self._settings
+
+	def trip_breaker(self):
+		"""Count one failure toward the circuit breaker (opens at 5, resets after 5 minutes)."""
+		frappe.cache.set_value(
+			"etims_circuit_breaker",
+			(frappe.cache.get_value("etims_circuit_breaker") or 0) + 1,
+			expires_in_sec=300,
+		)
 
 	def post(self, endpoint, payload, reference_doctype=None, reference_name=None, require_auth=True):
 		"""POST to KRA API with circuit breaker, timeout, retry, and audit trail.
@@ -82,6 +104,9 @@ class KRAClient:
 		retry_delay = self.settings.get("retry_delay", 2)
 		url = self._get_base_url() + endpoint
 
+		write = endpoint in WRITE_ENDPOINTS
+		count_failure = not (write and self.defer_breaker)
+
 		for attempt in range(max_retries):
 			try:
 				response = requests.post(url, json=payload, headers=self.headers, timeout=timeout)
@@ -90,6 +115,7 @@ class KRAClient:
 					return {
 						"Error": f"KRA API returned empty response (HTTP {response.status_code})",
 						"Retryable": True,
+						"OutcomeUnknown": write,
 					}
 				result = self._handle_response(response.json(), endpoint)
 				if "Success" in result:
@@ -113,14 +139,14 @@ class KRAClient:
 				return {
 					"Error": f"KRA API returned invalid JSON (HTTP {response.status_code})",
 					"Retryable": True,
+					"OutcomeUnknown": write,
 				}
 			except requests.ConnectionError:
-				frappe.cache.set_value(
-					"etims_circuit_breaker",
-					(frappe.cache.get_value("etims_circuit_breaker") or 0) + 1,
-					expires_in_sec=300,
-				)
-				if attempt < max_retries - 1:
+				if count_failure:
+					self.trip_breaker()
+				# Never re-POST a write inside the client: the request may have reached KRA
+				# before the connection dropped. The caller looks KRA up first.
+				if attempt < max_retries - 1 and not write:
 					time.sleep(retry_delay)
 					continue
 				self._log_error(endpoint, f"Connection failed after {max_retries} attempts")
@@ -132,13 +158,15 @@ class KRAClient:
 					f"Connection failed after {max_retries} attempts",
 					"failure",
 				)
-				return {"Error": f"KRA API unreachable after {max_retries} attempts", "Retryable": True}
+				return {
+					"Error": f"KRA API unreachable after {attempt + 1} attempts",
+					"Retryable": True,
+					"OutcomeUnknown": write,
+					"BreakerDeferred": not count_failure,
+				}
 			except requests.Timeout:
-				frappe.cache.set_value(
-					"etims_circuit_breaker",
-					(frappe.cache.get_value("etims_circuit_breaker") or 0) + 1,
-					expires_in_sec=300,
-				)
+				if count_failure:
+					self.trip_breaker()
 				self._log_error(endpoint, f"Timeout after {timeout}s")
 				self._log_api_call(
 					endpoint,
@@ -148,7 +176,12 @@ class KRAClient:
 					f"Request timed out after {timeout}s",
 					"failure",
 				)
-				return {"Error": f"KRA API timed out after {timeout} seconds", "Retryable": True}
+				return {
+					"Error": f"KRA API timed out after {timeout} seconds",
+					"Retryable": True,
+					"OutcomeUnknown": write,
+					"BreakerDeferred": not count_failure,
+				}
 			except Exception as e:
 				self._log_error(endpoint, traceback.format_exc())
 				return {"Error": f"KRA API error: {e!s}", "Retryable": False}

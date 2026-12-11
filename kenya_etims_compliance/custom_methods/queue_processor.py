@@ -1,13 +1,17 @@
 import json
 import traceback
+from datetime import datetime, timedelta
 
 import frappe
 import requests
 from frappe import _
-from frappe.utils import add_days, add_to_date, now_datetime
+from frappe.utils import add_to_date, cint, now_datetime
 from rq.timeouts import JobTimeoutException
 
-from kenya_etims_compliance.custom_methods.notifications import send_queue_failure_alert
+from kenya_etims_compliance.custom_methods.notifications import (
+	send_queue_failure_alert,
+	send_unsigned_invoice_alert,
+)
 from kenya_etims_compliance.utils.etims_utils import eTIMS
 from kenya_etims_compliance.utils.kra_client import KRAClient
 from kenya_etims_compliance.utils.credit_notes import return_payload_problems
@@ -124,11 +128,8 @@ def process_queue_entry(queue_entry_name):
 	Calls the KRA API and updates both the queue entry and source document.
 	"""
 	# Lock the queue entry to prevent concurrent processing
-	queue = frappe.qb.DocType("eTIMS Invoice Queue")
-	locked_status = (
-		frappe.qb.from_(queue).where(queue.name == queue_entry_name).for_update().select(queue.status)
-	).run(as_dict=True)
-	if not locked_status or locked_status[0].status not in ("Queued", "Failed"):
+	locked = _lock_queue_row(queue_entry_name)
+	if not locked or locked.status not in ("Queued", "Failed"):
 		return  # Already processing or sent
 
 	queue_entry = frappe.get_doc("eTIMS Invoice Queue", queue_entry_name)
@@ -179,7 +180,7 @@ def process_queue_entry(queue_entry_name):
 
 	try:
 		payload = json.loads(queue_entry.payload)
-		client = KRAClient(branch_id=queue_entry.branch_id or None)
+		client = KRAClient(branch_id=queue_entry.branch_id or None, defer_breaker=True)
 
 		# Connection pre-flight check (Spec 6.7)
 		# NOTE: Some physical OSCU devices do not support selectOrgUsrInfo
@@ -218,9 +219,24 @@ def process_queue_entry(queue_entry_name):
 		if not api_method:
 			raise ValueError(f"Unknown API endpoint: {queue_entry.api_endpoint}")
 
+		# A retry may follow an attempt KRA recorded but never acknowledged: ask before re-sending.
+		if queue_entry.api_endpoint == "save_sales" and (queue_entry.retry_count or 0) > 0:
+			_, rows = _fetch_kra_sales(client, payload)
+			known = _find_sale(rows, payload)
+			if known and _adopt(
+				queue_entry, known, "Found at KRA before re-sending; signature adopted, nothing re-sent."
+			):
+				return
+
 		result = api_method(payload)
 
 		if "Error" in result:
+			if (
+				result.get("OutcomeUnknown")
+				and queue_entry.api_endpoint == "save_sales"
+				and _verify_with_kra(queue_entry, client, payload, result)
+			):
+				return
 			raise ValueError(result["Error"])
 
 		# KRA accepted — past this point a failure must not downgrade to Failed.
@@ -277,7 +293,7 @@ def process_queue_entry(queue_entry_name):
 			queue_entry.api_endpoint == "save_sales"
 			and "(924)" in str(e)
 			and (queue_entry.retry_count or 0) < (queue_entry.max_retries or 3)
-			and _renumber_duplicate_invoice(queue_entry)
+			and _handle_duplicate_number(queue_entry)
 		):
 			return
 
@@ -309,35 +325,183 @@ def process_queue_entry(queue_entry_name):
 			_handle_exhausted(queue_entry)
 
 
-def _renumber_duplicate_invoice(queue_entry):
-	"""Move a 924-rejected Sales Invoice to the next free eTIMS number and re-queue.
+# --- Settling an outcome we cannot see ----------------------------------------
+# A timeout, reset or unreadable reply on saveTrnsSalesOsdc says nothing about whether
+# KRA recorded the invoice (Nuruwatt ACC-SINV-2026-00969: KRA signed it, we saw a
+# timeout). So "outcome unknown" is settled by asking KRA, never by re-sending: a record
+# that is ours is adopted (its receipt goes through the normal success handler), an
+# unreachable KRA parks the row as NEEDS_VERIFICATION, and only a verified absence falls
+# back to a retry. A retry reuses the same invcNo, so KRA's 924 stops a duplicate.
+NEEDS_VERIFICATION = "Needs Verification"
 
-	New number = max(KRA's highest, local highest) + 1. Returns False (no change)
-	if KRA's record at the rejected number is this very invoice (lost-ack retry):
-	renumbering then would create a DUPLICATE fiscal receipt.
+
+def _lock_queue_row(name):
+	"""FOR UPDATE on a queue row; its status and processing_at, or None if it is gone."""
+	queue = frappe.qb.DocType("eTIMS Invoice Queue")
+	rows = (
+		frappe.qb.from_(queue)
+		.where(queue.name == name)
+		.for_update()
+		.select(queue.status, queue.processing_at)
+	).run(as_dict=True)
+	return rows[0] if rows else None
+
+
+def _fetch_kra_sales(client, payload, days=1):
+	"""(reached, rows): KRA's sales list from `days` before the invoice's salesDt.
+
+	A short window keeps the lookup itself from timing out (the old 400-day one did).
+	"""
+	try:
+		since = datetime.strptime(str(payload.get("salesDt")), "%Y%m%d") - timedelta(days=days)
+	except ValueError:
+		since = now_datetime() - timedelta(days=days + 1)
+	res = client.search_trns("selectTrnsSalesList", {"lastReqDt": since.strftime("%Y%m%d%H%M%S")})
+	if "Success" not in res:
+		return False, []
+	return True, (res["Success"] or {}).get("salesList") or []
+
+
+def _same_sale(row, payload):
+	"""Does a KRA sales-list row describe this payload's invoice?"""
+	try:
+		same_no = int(row.get("invcNo")) == int(payload.get("invcNo"))
+		same_amt = abs(float(row.get("totAmt") or 0) - float(payload.get("totAmt") or 0)) < 0.005
+	except (TypeError, ValueError):
+		return False
+	same_type = not (row.get("rcptTyCd") and payload.get("rcptTyCd")) or row["rcptTyCd"] == payload["rcptTyCd"]
+	return (
+		same_no
+		and same_amt
+		and same_type
+		and str(row.get("salesDt")) == str(payload.get("salesDt"))
+		and (row.get("custNm") or "") == (payload.get("custNm") or "")
+	)
+
+
+def _find_sale(rows, payload):
+	return next((r for r in rows if _same_sale(r, payload)), None)
+
+
+def _receipt_block(row):
+	"""The SCU receipt fields of a KRA sales-list row, shaped like a save_sales response.
+
+	None when the row lacks a signature or a 14-digit sdcDateTime: nothing to adopt.
+	"""
+	nested = row.get("receipt") if isinstance(row.get("receipt"), dict) else {}
+	keys = ("curRcptNo", "totRcptNo", "intrlData", "rcptSign", "sdcDateTime")
+	data = {k: nested.get(k) or row.get(k) for k in keys}
+	stamp = "".join(ch for ch in str(data["sdcDateTime"] or "") if ch.isdigit())
+	if not data["rcptSign"] or len(stamp) != 14:
+		return None
+	data["sdcDateTime"] = stamp
+	return data
+
+
+def _adopt(queue_entry, row, note):
+	"""KRA already holds this invoice: finish it from KRA's receipt. False if the row has none."""
+	data = _receipt_block(row)
+	if not data:
+		return False
+	queue_entry.reload()
+	queue_entry.status = "Sent"
+	queue_entry.sent_at = now_datetime()
+	queue_entry.next_retry_at = None
+	queue_entry.response_data = json.dumps(data)
+	queue_entry.last_error = note[:2000]
+	queue_entry.save(ignore_permissions=True)
+	frappe.db.set_value(
+		queue_entry.reference_doctype,
+		queue_entry.reference_name,
+		"custom_etims_last_error",
+		"",
+		update_modified=False,
+	)
+	frappe.db.commit()
+	# Signature, QR, receipt record and the stock leg run here, once.
+	_handle_success(queue_entry, {"Success": data})
+	return True
+
+
+def _hold_for_verification(queue_entry, reason):
+	"""Park the row: KRA may hold this invoice and cannot be asked. Never auto-retried or re-sent."""
+	queue_entry.reload()
+	queue_entry.status = NEEDS_VERIFICATION
+	queue_entry.next_retry_at = None
+	queue_entry.last_error = reason[:2000]
+	queue_entry.save(ignore_permissions=True)
+	frappe.db.commit()
+	_update_source_status(queue_entry, NEEDS_VERIFICATION, reason)
+	return True
+
+
+def _verify_with_kra(queue_entry, client, payload, result):
+	"""Settle a save_sales whose outcome is unknown. True = settled (adopted or parked);
+	False = KRA answered and has no such invoice, so the normal retry path applies.
+
+	The circuit breaker counts the timeout only now: a record found means KRA was up
+	and slow, not down; an unreachable or empty answer is a real failure.
+	"""
+	reached, rows = _fetch_kra_sales(client, payload)
+	known = _find_sale(rows, payload)
+	if known:
+		note = (
+			f"{result['Error']} -- KRA already holds invoice {payload.get('invcNo')}; "
+			"signature adopted from KRA, not re-sent."
+		)
+		return _adopt(queue_entry, known, note) or _hold_for_verification(
+			queue_entry, note + " KRA's record has no receipt signature: verify manually."
+		)
+	if result.get("BreakerDeferred"):
+		client.trip_breaker()
+	if not reached:
+		return _hold_for_verification(
+			queue_entry,
+			f"{result['Error']} -- KRA could not be reached to check whether invoice "
+			f"{payload.get('invcNo')} was recorded; not re-sent.",
+		)
+	return False
+
+
+def _handle_duplicate_number(queue_entry):
+	"""KRA 924 (invcNo already used). Look up whose record it is before anything else.
+
+	Ours (lost acknowledgement): adopt it. Someone else's: renumber. Cannot tell: park.
+	"""
+	queue_entry.reload()
+	payload = json.loads(queue_entry.payload)
+	client = KRAClient(branch_id=queue_entry.branch_id or None)
+	reached, rows = _fetch_kra_sales(client, payload)
+	if reached and not rows:
+		reached, rows = _fetch_kra_sales(client, payload, days=30)  # quiet site: widen once
+	known = _find_sale(rows, payload)
+	if known:
+		note = (
+			f"KRA 924: invoice {payload.get('invcNo')} is already ours at KRA; "
+			"signature adopted, not re-sent."
+		)
+		return _adopt(queue_entry, known, note) or _hold_for_verification(
+			queue_entry, note + " KRA's record has no receipt signature: verify manually."
+		)
+	if not rows:
+		return _hold_for_verification(
+			queue_entry,
+			f"KRA 924 on invoice {payload.get('invcNo')}, but KRA's list could not be read "
+			"to see whose it is; not re-sent.",
+		)
+	return _renumber_duplicate_invoice(queue_entry, payload, rows)
+
+
+def _renumber_duplicate_invoice(queue_entry, payload, rows):
+	"""Move a 924-rejected Sales Invoice (KRA's record at that number is not ours) to the
+	next free eTIMS number and re-queue. New number = max(KRA's highest, local highest) + 1.
 	"""
 	from kenya_etims_compliance.custom_methods.sales_invoice import (
 		get_last_inv_number,
 		sync_kra_invoice_floor,
 	)
 
-	queue_entry.reload()
-	payload = json.loads(queue_entry.payload)
 	old = payload.get("invcNo")
-	res = eTIMS.searchTrns(trns_type="sales", last_req_dt=add_days(now_datetime(), -400))
-	rows = ((res.get("Success") or {}) if isinstance(res, dict) else {}).get("salesList") or []
-	if not rows:
-		return False  # cannot see KRA's state — leave Failed for manual recovery
-
-	for r in rows:
-		if (
-			r.get("invcNo") == old
-			and float(r.get("totAmt") or 0) == float(payload.get("totAmt") or 0)
-			and r.get("salesDt") == payload.get("salesDt")
-			and (r.get("custNm") or "") == (payload.get("custNm") or "")
-		):
-			return False  # already ours at KRA
-
 	doc = frappe.get_doc(queue_entry.reference_doctype, queue_entry.reference_name)
 	branch_id = doc.custom_tax_branch_office
 	sync_kra_invoice_floor(branch_id, rows=rows)
@@ -457,6 +621,164 @@ def retry_failed_invoices():
 			timeout=600,
 			queue_entry_name=entry.name,
 		)
+
+
+# --- Reconcile unsigned sales against KRA ---------------------------------------
+
+
+def _reconcilable(row, now):
+	"""Failed / Needs Verification rows, and Processing rows whose worker died."""
+	if row.status in ("Failed", NEEDS_VERIFICATION):
+		return True
+	stale = add_to_date(now, minutes=-PROCESSING_STALE_MINUTES)
+	return row.status == "Processing" and bool(row.processing_at) and row.processing_at < stale
+
+
+def _decide(entry, known, reached):
+	if not reached:
+		return "kra_unreachable"
+	if known:
+		return "adopt" if _receipt_block(known) else "hold_no_signature"
+	return "release_for_retry" if entry.status == NEEDS_VERIFICATION else "no_record"
+
+
+def _apply_decision(entry, known, decision):
+	"""Carry out one decision under the queue row lock. False if nothing changed."""
+	locked = _lock_queue_row(entry.name)
+	if not locked or not _reconcilable(locked, now_datetime()):
+		return False  # settled by someone else since we looked
+	queue_entry = frappe.get_doc("eTIMS Invoice Queue", entry.name)
+	if decision == "adopt":
+		note = "Reconciled with KRA: invoice already recorded there; signature adopted, nothing re-sent."
+		return _adopt(queue_entry, known, note)
+	if decision == "hold_no_signature":
+		return _hold_for_verification(
+			queue_entry, "KRA holds this invoice but its record has no receipt signature: verify manually."
+		)
+	if decision == "release_for_retry":
+		queue_entry.retry_count = (queue_entry.retry_count or 0) + 1
+		queue_entry.status = "Failed"
+		queue_entry.next_retry_at = _calculate_next_retry(queue_entry.retry_count)
+		queue_entry.last_error = "Verified with KRA: no record of this invoice there; retry scheduled."
+		queue_entry.save(ignore_permissions=True)
+		frappe.db.commit()
+		_update_source_status(queue_entry, "Failed", queue_entry.last_error)
+		return True
+	return False
+
+
+def _reconcile(invoice_name=None, dry_run=True, limit=50):
+	"""Settle unsigned sales submissions against what KRA actually recorded.
+
+	One KRA lookup per branch covers every candidate. Returns one report row per candidate:
+	{invoice, queue_entry, status, decision, applied}. A dry run never writes anything.
+	"""
+	now = now_datetime()
+	filters = {
+		"reference_doctype": "Sales Invoice",
+		"api_endpoint": "save_sales",
+		"status": ["in", ["Failed", NEEDS_VERIFICATION, "Processing"]],
+	}
+	if invoice_name:
+		filters["reference_name"] = invoice_name
+	entries = frappe.get_all(
+		"eTIMS Invoice Queue",
+		filters=filters,
+		fields=["name", "reference_name", "branch_id", "status", "processing_at", "payload"],
+		order_by="queued_at asc",
+		limit=limit,
+	)
+
+	by_branch = {}
+	for entry in entries:
+		if not _reconcilable(entry, now):
+			continue
+		docstatus, signature = frappe.db.get_value(
+			"Sales Invoice", entry.reference_name, ["docstatus", "custom_receipt_signature"]
+		) or (None, None)
+		if docstatus == 1 and not signature:
+			by_branch.setdefault(entry.branch_id or None, []).append(entry)
+
+	report = []
+	for branch, group in by_branch.items():
+		payloads = {e.name: json.loads(e.payload) for e in group}
+		client = KRAClient(branch_id=branch)
+		earliest = min(str(p.get("salesDt")) for p in payloads.values())
+		reached, rows = _fetch_kra_sales(client, {"salesDt": earliest})
+		for entry in group:
+			known = _find_sale(rows, payloads[entry.name]) if reached else None
+			decision = _decide(entry, known, reached)
+			applied = False if dry_run else _apply_decision(entry, known, decision)
+			report.append(
+				{
+					"invoice": entry.reference_name,
+					"queue_entry": entry.name,
+					"status": entry.status,
+					"decision": decision,
+					"applied": applied,
+				}
+			)
+	return report
+
+
+@frappe.whitelist()
+def reconcile_failed_sales(invoice_name=None, dry_run=1):
+	"""Settle Failed / Needs Verification / stuck sales submissions against KRA's records.
+
+	A record KRA holds for the invoice is adopted (signature, QR, receipt, stock leg run once,
+	nothing is re-sent). Dry run (the default) only reports what would happen. Safe to re-run.
+	"""
+	frappe.only_for("eTIMS Administrator")
+	return _reconcile(invoice_name, dry_run=cint(dry_run))
+
+
+def reconcile_unsigned_sales():
+	"""Scheduled job (every 10 min): reconcile unsigned sales against KRA."""
+	done = [r for r in _reconcile(dry_run=False) if r["applied"]]
+	if done:
+		frappe.logger().info(f"eTIMS reconcile settled {len(done)} sales: {done}")
+	return done
+
+
+# A submitted invoice with signing on that KRA has not signed after this long needs a person.
+UNSIGNED_ALERT_MINUTES = 10
+UNSIGNED_ALERT_REPEAT_SECONDS = 6 * 3600
+
+
+def alert_unsigned_invoices():
+	"""Scheduled job (every 10 min): notify eTIMS administrators of unsigned invoices.
+
+	Covers Failed, Needs Verification, stuck and never-queued alike: the test is the
+	absent signature, not the queue state. Each invoice re-alerts every 6 hours.
+	"""
+	now = now_datetime()
+	invoices = frappe.get_all(
+		"Sales Invoice",
+		filters={
+			"docstatus": 1,
+			"custom_update_invoice_in_tims": 1,
+			"custom_update_sales_to_etims": 0,
+			"creation": [
+				"between",
+				[
+					add_to_date(now, days=-REPAIR_LOOKBACK_DAYS),
+					add_to_date(now, minutes=-UNSIGNED_ALERT_MINUTES),
+				],
+			],
+		},
+		fields=["name", "custom_etims_queue_status"],
+		order_by="creation asc",
+		limit=100,
+	)
+	fresh = [i for i in invoices if not frappe.cache.get_value(f"etims_unsigned_alerted:{i.name}")]
+	if not fresh:
+		return []
+	send_unsigned_invoice_alert(fresh)
+	for invoice in fresh:
+		frappe.cache.set_value(
+			f"etims_unsigned_alerted:{invoice.name}", 1, expires_in_sec=UNSIGNED_ALERT_REPEAT_SECONDS
+		)
+	return [i.name for i in fresh]
 
 
 @frappe.whitelist()

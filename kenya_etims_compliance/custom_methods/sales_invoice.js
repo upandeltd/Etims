@@ -34,7 +34,8 @@ frappe.ui.form.on("Sales Invoice",{
                 "Queued": "blue",
                 "Processing": "orange",
                 "Sent": "green",
-                "Failed": "red"
+                "Failed": "red",
+                "Needs Verification": "orange"
             }[frm.doc.custom_etims_queue_status] || "grey";
 
             frm.dashboard.set_headline(
@@ -52,6 +53,27 @@ frappe.ui.form.on("Sales Invoice",{
                                 frappe.show_alert({message: __("Invoice re-queued for eTIMS"), indicator: "green"});
                                 frm.reload_doc();
                             }
+                        }
+                    });
+                }, __("eTIMS Actions"));
+            }
+
+            // Failed / unverified: ask KRA whether it already holds this invoice (adopts its
+            // signature if so; never re-sends).
+            if (["Failed", "Needs Verification"].includes(frm.doc.custom_etims_queue_status)
+                && frm.doc.docstatus === 1 && frappe.user.has_role("eTIMS Administrator")) {
+                frm.add_custom_button(__("Verify with KRA"), function() {
+                    frappe.call({
+                        method: "kenya_etims_compliance.custom_methods.queue_processor.reconcile_failed_sales",
+                        args: { invoice_name: frm.doc.name, dry_run: 0 },
+                        freeze: true,
+                        callback: function(r) {
+                            let row = (r.message || [])[0];
+                            frappe.show_alert({
+                                message: row ? __("KRA check: {0}", [row.decision]) : __("Nothing to verify"),
+                                indicator: row && row.applied ? "green" : "orange"
+                            });
+                            frm.reload_doc();
                         }
                     });
                 }, __("eTIMS Actions"));

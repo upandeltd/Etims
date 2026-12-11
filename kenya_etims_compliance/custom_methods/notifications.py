@@ -56,23 +56,48 @@ def send_kra_notice_alert(notice_name):
 	_send_to_etims_admins(subject, message)
 
 
-def _send_to_etims_admins(subject, message):
-	"""Send notification to all users with eTIMS Administrator role."""
+def _etims_admin_users():
+	"""Enabled users with the eTIMS Administrator role (the built-in Administrator is skipped)."""
 	admins = frappe.get_all(
 		"Has Role",
 		filters={
 			"role": "eTIMS Administrator",
 			"parenttype": "User",
 		},
-		fields=["parent"],
+		pluck="parent",
 		limit_page_length=0,
 	)
+	return [u for u in admins if u != "Administrator" and frappe.db.get_value("User", u, "enabled")]
 
-	for admin in admins:
-		user = admin.parent
-		if user == "Administrator" or not frappe.db.get_value("User", user, "enabled"):
-			continue
 
+def send_unsigned_invoice_alert(invoices):
+	"""Desk notification (bell, plus email per each user's settings) to eTIMS administrators.
+
+	invoices: rows with ``name`` of submitted Sales Invoices KRA has not signed.
+	"""
+	names = ", ".join(i.name for i in invoices[:10]) + (" ..." if len(invoices) > 10 else "")
+	subject = _("{0} invoice(s) not signed by KRA eTIMS for over 10 minutes").format(len(invoices))
+	message = _(
+		"Not signed: {0}. Open the invoice and use eTIMS Actions > Verify with KRA, "
+		"or run Reconcile Failed Sales."
+	).format(names)
+	for user in _etims_admin_users():
+		frappe.get_doc(
+			{
+				"doctype": "Notification Log",
+				"for_user": user,
+				"type": "Alert",
+				"subject": subject,
+				"email_content": message,
+				"document_type": "Sales Invoice",
+				"document_name": invoices[0].name,
+			}
+		).insert(ignore_permissions=True)
+
+
+def _send_to_etims_admins(subject, message):
+	"""Send notification to all users with eTIMS Administrator role."""
+	for user in _etims_admin_users():
 		try:
 			frappe.sendmail(
 				recipients=[user],
