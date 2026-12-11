@@ -10,6 +10,7 @@ from rq.timeouts import JobTimeoutException
 from kenya_etims_compliance.custom_methods.notifications import send_queue_failure_alert
 from kenya_etims_compliance.utils.etims_utils import eTIMS
 from kenya_etims_compliance.utils.kra_client import KRAClient
+from kenya_etims_compliance.utils.credit_notes import return_payload_problems
 
 def should_use_queue():
 	"""Return whether the queue should be used based on eTIMS settings."""
@@ -40,6 +41,26 @@ def _is_primary_submission(reference_doctype, api_endpoint):
 	return api_endpoint in PRIMARY_ENDPOINTS.get(reference_doctype, set())
 
 
+def _blocked_credit_note(queue_entry, ref_doc):
+	"""Park a queued sales return whose payload is not a valid credit note.
+
+	Covers rows queued before the fix: they are marked Failed with the reason,
+	with retries exhausted, so neither the scheduler nor a manual retry sends them.
+	"""
+	if queue_entry.api_endpoint != "save_sales" or ref_doc.doctype != "Sales Invoice":
+		return False
+	problems = return_payload_problems(ref_doc, json.loads(queue_entry.payload))
+	if not problems:
+		return False
+	queue_entry.status = "Failed"
+	queue_entry.retry_count = queue_entry.max_retries or 3
+	queue_entry.next_retry_at = None
+	queue_entry.last_error = "\n".join(problems)
+	queue_entry.save(ignore_permissions=True)
+	_update_source_status(queue_entry, "Failed", queue_entry.last_error)
+	return True
+
+
 def enqueue_invoice(doc, payload, api_endpoint, branch_id=None):
 	"""Create queue entry and enqueue background job.
 
@@ -52,6 +73,13 @@ def enqueue_invoice(doc, payload, api_endpoint, branch_id=None):
 	Returns:
 	    The created eTIMS Invoice Queue doc name
 	"""
+	# A sales return that is not a valid credit note must never reach KRA: it
+	# would be signed as a sale and cannot be taken back. Fail loudly instead.
+	if doc.doctype == "Sales Invoice" and api_endpoint == "save_sales":
+		problems = return_payload_problems(doc, payload)
+		if problems:
+			frappe.throw("<br>".join(problems), title=_("Credit note not sent to KRA"))
+
 	queue_entry = frappe.get_doc(
 		{
 			"doctype": "eTIMS Invoice Queue",
@@ -132,6 +160,9 @@ def process_queue_entry(queue_entry_name):
 		queue_entry.save(ignore_permissions=True)
 		frappe.db.commit()
 		_update_source_status(queue_entry, "Cancelled")
+		return
+
+	if _blocked_credit_note(queue_entry, ref_doc):
 		return
 
 	queue_entry.status = "Processing"

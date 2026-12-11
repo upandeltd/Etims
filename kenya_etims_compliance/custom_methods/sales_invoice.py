@@ -30,6 +30,7 @@ from kenya_etims_compliance.utils.etims_utils import (
 	split_item_tax,
 )
 from kenya_etims_compliance.utils.kra_client import KRAClient
+from kenya_etims_compliance.utils.credit_notes import apply_receipt_codes, return_payload_problems
 
 
 def _guard_kra_sales_lookup(invoice_no):
@@ -486,10 +487,11 @@ def trnsSalesSaveWrReq(doc, method):
 		# produced a payload that contradicted itself -- totTaxAmt 1.38
 		# against totTaxblAmt 0, with every band at zero. KRA accepts that;
 		# the return is then simply wrong. Hold it back the same way.
-		payload_problems = _payload_consistency_problems(payload)
+		payload_problems = _payload_consistency_problems(payload) + return_payload_problems(doc, payload)
 		if payload_problems:
 			reason = "\n".join(payload_problems)
 			doc.custom_etims_queue_status = "Failed"
+			doc.custom_etims_last_error = reason[:2000]
 			frappe.log_error(
 				title=f"eTIMS: {doc.name} payload inconsistent, held back",
 				message=reason,
@@ -1197,6 +1199,27 @@ def _normalize_payload_non_vat(payload):
 	return payload
 
 
+_RECEIPT_CODE_FIELDS = (
+	"custom_receipt_type_code",
+	"custom_invoice_status_code",
+	"custom_credit_note_reason_code",
+	"custom_original_invoice_number",
+)
+
+
+def _sync_receipt_codes(doc):
+	"""Re-derive the receipt type/status/reason right before the payload is built.
+
+	Covers invoices that never passed before_validate (submitted-then-signed,
+	bulk). A submitted document is persisted so the stored fields match what KRA got.
+	"""
+	apply_receipt_codes(doc)
+	if doc.docstatus == 1:
+		frappe.db.set_value(
+			"Sales Invoice", doc.name, {f: doc.get(f) for f in _RECEIPT_CODE_FIELDS}, update_modified=False
+		)
+
+
 def build_sales_payload(doc):
 	"""Build the KRA save_sales payload for a Sales Invoice.
 
@@ -1205,6 +1228,8 @@ def build_sales_payload(doc):
 	submit path. The A-E tax bands are aggregated per code (one pass, no
 	order dependence).
 	"""
+	_sync_receipt_codes(doc)
+
 	conc_datetime_str = eTIMS.strf_datetime_format(doc.modified)
 	date_time_str = datetime.now().strftime("%Y%m%d%H%M%S")
 	date_str = eTIMS.strf_date_object(doc.posting_date)
