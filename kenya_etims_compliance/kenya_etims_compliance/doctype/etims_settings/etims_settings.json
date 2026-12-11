@@ -49,7 +49,11 @@
   "wait_for_etims_before_print",
   "etims_print_wait_seconds",
   "sb_vat_obligation",
-  "vat_obligation"
+  "vat_obligation",
+  "sb_gava",
+  "gava_mode",
+  "gava_consumer_key",
+  "gava_consumer_secret"
  ],
  "fields": [
   {
@@ -330,6 +334,29 @@
    "fieldtype": "Select",
    "label": "VAT Obligation",
    "options": "Registered\nNot Registered"
+  },
+  {
+   "fieldname": "sb_gava",
+   "fieldtype": "Section Break",
+   "label": "KRA GavaConnect (developer.go.ke)"
+  },
+  {
+   "default": "Sandbox",
+   "description": "Used by the KRA PIN Checker and TOT Return Filing. Sandbox and Production keys are different; get them from your app on developer.go.ke.",
+   "fieldname": "gava_mode",
+   "fieldtype": "Select",
+   "label": "GavaConnect Mode",
+   "options": "Sandbox\nProduction"
+  },
+  {
+   "fieldname": "gava_consumer_key",
+   "fieldtype": "Data",
+   "label": "Consumer Key"
+  },
+  {
+   "fieldname": "gava_consumer_secret",
+   "fieldtype": "Password",
+   "label": "Consumer Secret"
   }
  ],
  "index_web_pages_for_search": 1,
