@@ -186,6 +186,9 @@ def validate(doc, method):
 	if doc.is_pos and (code := payment_type_code(doc)):
 		doc.custom_payment_type_code = code
 
+	if doc.custom_update_invoice_in_tims:
+		fill_tax_row_code(doc)
+
 	if doc.custom_invoice_number and doc.name:
 		doc_exists = frappe.db.exists("Sales Invoice", {"name": doc.name})
 
@@ -308,8 +311,35 @@ def insert_invoice_number(doc, method):
 		doc.custom_total_before_discount = total_discount_amount + doc.base_grand_total
 
 
+def fill_tax_row_code(doc):
+	"""Give the VAT tax row its KRA code when it has none.
+
+	POS invoices and any invoice whose Sales Taxes and Charges row comes from a
+	template without a code arrive with an empty ``custom_code``, so
+	``insert_tax_amounts`` never matches the row and the A-E bands/header
+	taxable amount go out as 0. The items already carry the code through their
+	Item Tax Template, so copy it when that is unambiguous.
+
+	shortcut: only when no row is coded yet and all items share one code, coded
+	onto the first non-Actual row; multi-code invoices need a row per code.
+	"""
+	rows = doc.taxes
+	if not rows or any(r.get("custom_code") for r in rows):
+		return
+
+	codes = {i.get("custom_tax_code") for i in doc.items if i.get("custom_tax_code")}
+	row = next((r for r in rows if r.get("charge_type") != "Actual"), None)
+	if len(codes) != 1 or not row:
+		return
+
+	code = codes.pop()
+	row.custom_code = code
+	row.custom_code_name = frappe.db.get_value("Item Tax Template", {"custom_code": code}, "custom_code_name")
+
+
 def insert_tax_amounts(doc):
 	if doc.items:
+		fill_tax_row_code(doc)
 		taxable_amounts = get_taxable_amounts(doc)
 		for key, value in taxable_amounts.items():
 			try:
