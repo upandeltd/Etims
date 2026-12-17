@@ -27,6 +27,7 @@ from kenya_etims_compliance.utils.etims_utils import (
 	eTIMS,
 	get_next_sar_number,
 	get_org_sar_number,
+	kra_unit_price,
 	split_item_tax,
 )
 from kenya_etims_compliance.utils.kra_client import KRAClient
@@ -954,14 +955,12 @@ def etims_sale_item_list_sales(doc):
 	sales_item_list = []
 	for idx, row in enumerate(merged_items.values(), start=1):
 		row["itemSeq"] = idx
-		# Not rounded to 2dp like the amount fields: for a merged multi-rate
-		# row (see the comment above) a 2dp-rounded average price makes
-		# qty * prc drift from splyAmt by tens of cents at realistic
-		# quantities, which KRA's own per-item cross-check rejects as
-		# "Supply/Taxable/Total amount is incorrect for item X" (910).
-		# splyAmt (the summed real transaction amount) stays authoritative;
-		# prc is back-derived from it, not the other way around.
-		row["prc"] = row["splyAmt"] / row["qty"] if row["qty"] else 0
+		# KRA rejects a prc with more than 2dp (910), so it is rounded. splyAmt
+		# (the summed real amount) stays authoritative and prc is back-derived
+		# from it, so on a merged multi-rate row qty * prc can drift from
+		# splyAmt by up to qty * 0.005 -- the unrounded price used to avoid that
+		# (ACC-SINV-2026-00031) but is itself rejected.
+		row["prc"] = kra_unit_price(row["splyAmt"], row["qty"])
 		row["dcRt"] = round((row["dcAmt"] / row["splyAmt"]) * 100, 2) if row["splyAmt"] else 0
 		sales_item_list.append(row)
 
@@ -998,7 +997,7 @@ def etims_sale_item_list_stock(doc):
 				"pkg": item.get("qty"),
 				"qtyUnitCd": item_detail[0].get("custom_quantity_unit_code"),
 				"qty": abs(item.get("qty")),
-				"prc": abs(item.get("base_rate")),
+				"prc": kra_unit_price(item.get("base_amount"), item.get("qty")),
 				"splyAmt": abs(item.get("base_amount")),
 				"dcRt": abs(item.get("discount_percentage")),
 				"dcAmt": abs(round((flt(item.get("custom_discount_amount_kes")) * flt(item.get("qty"))), 2)),

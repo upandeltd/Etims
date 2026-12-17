@@ -61,9 +61,11 @@ class TestEtimsSaleItemListSales(FrappeTestCase):
         row = result[0]
         self.assertEqual(row["qty"], 280)
         self.assertEqual(row["splyAmt"], 196800.0)
-        # The bug: rounding prc to 2dp before this multiply drifts splyAmt by
-        # ~0.80 at this quantity, which is what KRA's cross-check rejected.
-        self.assertAlmostEqual(row["qty"] * row["prc"], row["splyAmt"], delta=0.01)
+        # prc is now 2dp (KRA 910 on more decimals), so qty * prc can no longer
+        # equal splyAmt exactly; splyAmt stays authoritative and the drift is
+        # bounded by qty * 0.005. See test_etims_prc_precision.
+        self.assertEqual(row["prc"], 702.86)
+        self.assertLessEqual(abs(row["qty"] * row["prc"] - row["splyAmt"]), row["qty"] * 0.005 + 1e-6)
 
     @patch("kenya_etims_compliance.custom_methods.sales_invoice.split_item_tax")
     @patch("kenya_etims_compliance.custom_methods.sales_invoice.get_tax_template_details")

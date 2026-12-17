@@ -14,6 +14,7 @@ from kenya_etims_compliance.utils.etims_utils import (
 	get_next_sar_number,
 	get_org_sar_number,
 	get_tax_template_details,
+	kra_unit_price,
 	split_item_tax,
 )
 from kenya_etims_compliance.utils.permissions import (
@@ -670,7 +671,7 @@ def etims_pur_item_list(doc):
 			"pkg": abs(flt(item.get("qty"))),
 			"qtyUnitCd": item_detail[0].get("custom_quantity_unit_code"),
 			"qty": abs(flt(item.get("qty"))),
-			"prc": abs(flt(item.get("rate"))),
+			"prc": kra_unit_price(item.get("amount"), item.get("qty")),
 			"splyAmt": abs(flt(item.get("amount"))),
 			"dcRt": abs(flt(item.get("discount_percentage"))),
 			"dcAmt": abs(flt(item.get("discount_amount"))),
@@ -720,7 +721,7 @@ def etims_stock_item_list(doc):
 				"pkg": abs(flt(item.get("qty"))),
 				"qtyUnitCd": item_detail[0].get("custom_quantity_unit_code"),
 				"qty": abs(flt(item.get("qty"))),
-				"prc": abs(flt(item.get("rate"))),
+				"prc": kra_unit_price(item.get("amount"), item.get("qty")),
 				"splyAmt": abs(flt(item.get("amount"))),
 				"dcRt": abs(flt(item.get("discount_percentage"))),
 				"dcAmt": abs(flt(item.get("discount_amount"))),

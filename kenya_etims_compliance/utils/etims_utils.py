@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 
 import frappe
 from frappe import _
@@ -889,6 +890,24 @@ def get_item_tax_template_rate(template_name):
 	return flt(
 		frappe.db.get_value("Item Tax Template Detail", {"parent": template_name}, "tax_rate")
 	)
+
+
+def kra_unit_price(amount, qty):
+	"""Unit price (``prc``) for a KRA itemList row: ``amount / qty`` at 2dp.
+
+	KRA rejects any ``prc`` with more than two decimals (910, "numeric value out
+	of bounds (<16 digits>.<2 digits> expected)"), so it is quantised here, in
+	one place. ``splyAmt`` stays the authoritative amount and is never touched:
+	``qty * prc`` may differ from it by at most ``qty * 0.005``. Always a
+	positive magnitude, like the other item amounts (credit notes included).
+	"""
+	qty = Decimal(str(abs(flt(qty))))
+	if not qty:
+		return 0
+	# Decimal, not flt(x, 2): flt(precision) consults System Settings (a DB
+	# read) and quietly returns 0.0 when there is no site connection.
+	price = Decimal(str(abs(flt(amount)))) / qty
+	return float(price.quantize(Decimal("0.01"), ROUND_HALF_UP))
 
 
 def split_item_tax(gross_amount, net_amount, item_tax_template):
