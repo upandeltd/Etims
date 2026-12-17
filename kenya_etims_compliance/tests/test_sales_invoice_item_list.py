@@ -130,3 +130,30 @@ class TestEtimsSaleItemListStock(FrappeTestCase):
         result = si.etims_sale_item_list_stock(doc)
 
         self.assertEqual(result, [])
+
+
+class TestInvoiceLevelDiscount(FrappeTestCase):
+    """A 10% invoice discount on a 16% tax-inclusive line (ACC-SINV-2026-00036 shape):
+    gross 680, ERPNext's discounted net 527.59. gross - net is tax PLUS discount."""
+
+    @patch("kenya_etims_compliance.utils.etims_utils.get_item_tax_template_rate", return_value=16)
+    def test_tax_is_the_band_rate_on_the_discounted_net(self, _rate):
+        from kenya_etims_compliance.utils.etims_utils import split_item_tax
+
+        self.assertEqual(split_item_tax(680, 527.59, "KRA B - 16.00%"), (527.59, 84.41))
+        # no discount: unchanged, tax is still gross - net
+        self.assertEqual(split_item_tax(1200, 1034.48, "KRA B - 16.00%"), (1034.48, 165.52))
+
+    @patch("kenya_etims_compliance.custom_methods.sales_invoice.split_item_tax", return_value=(527.59, 84.41))
+    @patch("kenya_etims_compliance.custom_methods.sales_invoice.get_tax_template_details", return_value="B")
+    @patch("kenya_etims_compliance.custom_methods.sales_invoice.frappe")
+    def test_the_gap_becomes_the_line_discount(self, frappe_mock, _code, _split):
+        doc = MagicMock()
+        row = _row(qty=2, rate=340, tax_template="KRA B - 16.00%")
+        doc.items = [row]
+        frappe_mock.db.get_all.return_value = [ITEM_DETAIL]
+
+        line = si.etims_sale_item_list_sales(doc)[0]
+
+        self.assertEqual((line["splyAmt"], line["dcAmt"], line["totAmt"]), (680.0, 68.0, 612.0))
+        self.assertEqual(line["taxblAmt"] + line["taxAmt"], line["totAmt"])

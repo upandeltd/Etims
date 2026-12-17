@@ -931,7 +931,14 @@ def split_item_tax(gross_amount, net_amount, item_tax_template):
 	net_amount = abs(flt(net_amount))
 	if net_amount < gross_amount:
 		# Inclusive: ERPNext already backed the tax out of this row — trust it.
-		return round(net_amount, 2), round(gross_amount - net_amount, 2)
+		tax_amt = round(gross_amount - net_amount, 2)
+		# An invoice-level discount shrinks net_amount too, so gross - net is then
+		# tax PLUS discount. The band rate on the discounted net is the real tax.
+		rate = get_item_tax_template_rate(item_tax_template)
+		band_tax = round(net_amount * rate / 100, 2)
+		if rate and abs(band_tax - tax_amt) > 0.05:
+			tax_amt = band_tax
+		return round(net_amount, 2), tax_amt
 	# Exclusive (or genuinely 0%-rated): net_amount carries no tax information
 	# either way — derive this item's own tax directly from its band's rate.
 	tax_amt = round(gross_amount * get_item_tax_template_rate(item_tax_template) / 100, 2)

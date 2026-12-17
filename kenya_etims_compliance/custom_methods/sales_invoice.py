@@ -908,6 +908,11 @@ def etims_sale_item_list_sales(doc):
 		taxbl_amt, tax_amt = split_item_tax(
 			item.get("base_amount"), item.get("base_net_amount"), item.get("item_tax_template")
 		)
+		# An invoice-level discount leaves the line's amount above taxable + tax;
+		# KRA needs that gap as the line's discount so totAmt = splyAmt - dcAmt.
+		shared_discount = round(abs(flt(item.get("base_amount"))) - taxbl_amt - tax_amt, 2)
+		if shared_discount > 0.02:
+			dc_amt = shared_discount
 		row = {
 			"itemCd": item_cd,
 			"itemClsCd": item_detail[0].get("custom_item_classification_code"),
